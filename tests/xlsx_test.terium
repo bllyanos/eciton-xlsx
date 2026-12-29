@@ -1,0 +1,153 @@
+import archives
+import assert
+import lists
+import maps
+import math
+import options
+import results
+import strings
+import time
+import xlsx
+
+type Color = Red | Green
+
+struct Order do
+  item: String
+  @xlsx.Name("Unit price")
+  @xlsx.Format("#,##0.00")
+  price: Decimal
+  @xlsx.Time
+  ordered: Int
+  count: Option[Int]
+  color: Color
+  id: Int
+  paid: Bool = true
+end
+
+DAY = time.moment(time.Date(year: 2026, month: 12, day: 29))
+
+fn decimal(text: String) Decimal, do: options.unwrap(strings.parse_decimal(text))
+
+# A file whose only sheet has this XML inside.
+fn file(sheet: String) Bytes, do: file(sheet, {})
+
+fn file(sheet: String, others: Map[String, Bytes]) Bytes do
+  first = results.unwrap(xlsx.write([xlsx.Sheet(name: "A", rows: [])]))
+  parts = results.unwrap(archives.unzip(first, 1_000_000))
+  parts = maps.put(parts, "xl/worksheets/sheet1.xml", strings.bytes("<worksheet><sheetData>#{sheet}</sheetData></worksheet>"))
+  results.unwrap(archives.zip(maps.merge(parts, others)))
+end
+
+fn rows(sheet: String) Result[List[List[xlsx.Cell]], String], do: results.map(xlsx.parse(file(sheet)), all -> all[0].rows)
+
+test "structs go into a file and come back" do
+  orders = [
+    Order(item: "Tea & <cake> \"x\"", price: decimal("1234.5"), ordered: DAY, count: None, color: Red, id: 9_007_199_254_740_993),
+    Order(item: "=1+1", price: decimal("0.1"), ordered: DAY + 52_200_123, count: Some(3), color: Green, id: 7, paid: false),
+  ]
+  data = results.unwrap(xlsx.write([xlsx.Sheet(name: "Notes", rows: []), xlsx.sheet("Orders", Order, orders)]))
+  assert.equal(xlsx.read(data, Order, "Orders"), Ok(orders))
+  assert.equal(xlsx.read(data, Order), Ok([]))
+  again: Result[List[Order], String] = xlsx.read(data, Order, "orders")
+  assert.equal(again, Err("there is no sheet `orders`, only `Notes`, `Orders`"))
+  sheets = results.unwrap(xlsx.parse(data))
+  assert.equal(sheets[1].rows[0][1], xlsx.Text(text: "Unit price"))
+  assert.equal(sheets[1].rows[1][2], xlsx.Moment(at: DAY))
+end
+
+test "all kinds of cells" do
+  cells = [
+    [xlsx.Text(text: "  a\n b\t\r c"), xlsx.Empty, xlsx.Number(value: -1.5e-9), xlsx.Number(value: 1.0e300), xlsx.Flag(value: true)],
+    [],
+    [xlsx.Text(text: "_x0041_ \u{1}\u{fffe}👋"), xlsx.Failure(text: "#N/A")],
+    lists.map([(1900, 1, 1), (1900, 2, 28), (1900, 3, 1), (1970, 1, 1), (9999, 12, 31)], (year, month, day) -> xlsx.Moment(at: time.moment(time.Date(year:, month:, day:)))),
+    lists.map(1..60, i -> xlsx.Number(value: 0.1 * math.to_float(i))),
+  ]
+  sheet = xlsx.Sheet(name: "Odd & <\"é\">", rows: cells)
+  back = results.unwrap(xlsx.parse(results.unwrap(xlsx.write([sheet]))))
+  assert.equal(back[0].rows, cells)
+  assert.equal(back[0].name, sheet.name)
+  # What a spreadsheet cannot hold.
+  other = xlsx.Sheet(name: "a", rows: [[xlsx.Moment(at: -5_333_126_400_000), xlsx.Number(value: 1.0e300 * 1.0e300), xlsx.Text(text: "a\r\nb"), xlsx.Formula(text: "=SUM(1,2)"), xlsx.Flag(value: false)]])
+  back = results.unwrap(xlsx.parse(results.unwrap(xlsx.write([other]))))
+  assert.equal(back[0].rows, [[xlsx.Text(text: "1801-01-01"), xlsx.Failure(text: "#NUM!"), xlsx.Text(text: "a\nb"), xlsx.Empty, xlsx.Flag(value: false)]])
+end
+
+test "the text of cells" do
+  cells = [xlsx.Empty, xlsx.Number(value: 3.0), xlsx.Number(value: 5.6000000000000005), xlsx.Flag(value: true), xlsx.Moment(at: DAY), xlsx.Moment(at: DAY + 52_200_000), xlsx.Moment(at: DAY + 5)]
+  assert.equal(lists.map(cells, xlsx.text_of), ["", "3", "5.6", "TRUE", "2026-12-29", "2026-12-29 14:30:00", "2026-12-29 00:00:00.005"])
+end
+
+struct Loose do
+  name: String
+  count: Int = 5
+  price: Option[Decimal] = None
+end
+
+test "values that do not fit exactly" do
+  read = rows -> xlsx.decode(rows, Loose)
+  text = t -> xlsx.Text(text: t)
+  head = [text("price"), text("other"), text(" name "), text("count")]
+  # Empty rows are skipped, numbers can be texts, and a text can be a number.
+  found = read([[], head, [xlsx.Number(value: 5.6000000000000005), xlsx.Empty, xlsx.Number(value: 812.0), text(" 7 ")], [], [text("1.5")]])
+  assert.equal(found, Ok([Loose(name: "812", count: 7, price: Some(decimal("5.6"))), Loose(name: "", count: 5, price: Some(decimal("1.5")))]))
+  assert.is_true(strings.starts_with(results.unwrap_err(read([head, [], [xlsx.Empty, xlsx.Empty, text("a"), text("many")]])), "row 3, count: "))
+  assert.is_true(strings.starts_with(results.unwrap_err(read([head, [xlsx.Failure(text: "#DIV/0!"), xlsx.Empty, text("a")]])), "row 2, price: "))
+  assert.is_true(results.is_err(read([head, [xlsx.Empty, xlsx.Empty, text("a"), xlsx.Number(value: 1.5)]])))
+  assert.equal(read([[text("name"), text("name")]]), Err("there are two columns called `name`"))
+  assert.is_true(results.is_err(read([[text("count")], [xlsx.Number(value: 1.0)]])))
+  assert.equal(read([]), Ok([]))
+end
+
+test "files of other programs" do
+  # Prefixes, other quotes, comments, CDATA, places left out, and texts in several parts.
+  xml = "<x:row><x:c t='inlineStr'><x:is><x:r><x:t>a</x:t></x:r><!-- <x:t>no</x:t> --><x:r><x:t><![CDATA[<b>]]></x:t></x:r><x:rPh><x:t>no</x:t></x:rPh></x:is></x:c><x:c><x:v> 2 </x:v></x:c><x:c/></x:row>"
+  assert.equal(rows(xml), Ok([[xlsx.Text(text: "a<b>"), xlsx.Number(value: 2.0)]]))
+  assert.equal(rows("<row r=\"3\"><c r=\"AB3\" t=\"b\"><v>1</v></c></row>"), Ok([[], [], lists.repeat(xlsx.Empty, 27) + [xlsx.Flag(value: true)]]))
+  assert.equal(rows("<row><c t=\"d\"><v>2026-12-29T00:00:00Z</v></c></row>"), Ok([[xlsx.Moment(at: DAY)]]))
+  assert.equal(rows("<row><c t=\"str\"><f>A1&amp;\">\"</f><v>x &#169; &#x1F44B; &nope;</v></c></row>"), Ok([[xlsx.Text(text: "x © 👋 &nope;")]]))
+end
+
+fn look(format: String) xlsx.Cell do
+  styles = "<styleSheet><numFmts><numFmt numFmtId=\"170\" formatCode=\"#{format}\"/></numFmts><cellXfs><xf numFmtId=\"170\"/></cellXfs></styleSheet>"
+  results.unwrap(xlsx.parse(file("<row><c s=\"0\"><v>46385</v></c></row>", {"xl/styles.xml": strings.bytes(styles)})))[0].rows[0][0]
+end
+
+test "which formats are dates" do
+  for format in ["yyyy-mm-dd", "[$-409]d\\. mmm yyyy;@", "hh:mm", "DD/MM/YY"] do assert.equal(look(format), xlsx.Moment(at: DAY)) end
+  for format in ["0.00", "General", "[Red]0", "0 &quot;days&quot;", "[h]:mm:ss", "0\\d", "_d0"] do assert.equal(look(format), xlsx.Number(value: 46385.0)) end
+end
+
+test "broken and malicious files" do
+  assert.equal(xlsx.parse(b""), Err("this is no .xlsx file"))
+  assert.equal(xlsx.parse(b"\xd0\xcf\x11\xe0\xa1"), Err("this is an old .xls file, or one with a password"))
+  assert.is_true(results.is_err(xlsx.parse(b"PK\x03\x04 and nothing")))
+  assert.equal(xlsx.parse(results.unwrap(archives.zip({"a.txt": b"a"}))), Err("this is no .xlsx file, as it has no workbook"))
+  assert.equal(rows("<row r=\"2\"/><row r=\"1\"/>"), Err("sheet `A`: the rows are in a wrong order"))
+  assert.equal(rows("<row><c r=\"B1\"/><c r=\"A1\"/></row>"), Err("sheet `A`: the cells of row 1 are in a wrong order"))
+  assert.is_true(results.is_err(rows("<row><c r=\"ZZZZZZZZZZZZZZZZZZZZZZZZZ1\"><v>1</v></c></row>")))
+  assert.is_true(results.is_err(rows("<row r=\"99999999999\"><c><v>1</v></c></row>")))
+  assert.equal(rows("<row><c><v>x</v></c></row>"), Err("sheet `A`: `x` is no number"))
+  assert.equal(rows("<row><c><v>1e999</v></c></row>"), Err("sheet `A`: `1e999` is no number"))
+  assert.equal(xlsx.text_of(xlsx.Number(value: 1.0e300 * 1.0e300)), "inf")
+  assert.is_true(results.is_err(xlsx.decode([[xlsx.Text(text: "name"), xlsx.Text(text: "price")], [xlsx.Text(text: "a"), xlsx.Text(text: "nan")]], Loose)))
+  assert.equal(rows("<row><c t=\"s\"><v>4</v></c></row>"), Err("sheet `A`: the text 4 is missing"))
+  # Few bytes for many cells.
+  wide = lists.map(1..1000, i -> "<row r=\"#{i}\"><c r=\"XFD#{i}\"><v>1</v></c></row>") |> lists.join("")
+  assert.equal(rows(wide), Err("sheet `A`: there are too many empty cells"))
+  huge = file("", {"xl/media/a": strings.bytes(strings.repeat("a", 3_000_000))})
+  assert.is_true(results.is_err(xlsx.parse(huge, 1_000_000)))
+  assert.is_true(results.is_ok(xlsx.parse(huge)))
+end
+
+test "what a spreadsheet does not accept" do
+  write = (name, cells) -> results.is_ok(xlsx.write([xlsx.Sheet(name:, rows: [cells])]))
+  assert.is_true(write(strings.repeat("a", 31), []))
+  for name in ["", strings.repeat("a", 32), "a/b", "a[1]", "'a", "a:b"] do assert.is_true(not write(name, [])) end
+  assert.is_true(write("a", [xlsx.Text(text: strings.repeat("a", 32_767))]))
+  assert.is_true(not write("a", [xlsx.Text(text: strings.repeat("a", 32_768))]))
+  assert.is_true(not write("a", [xlsx.Text(text: strings.repeat("👋", 16_384))]))
+  assert.is_true(not write("a", lists.repeat(xlsx.Empty, 16_385)))
+  assert.equal(xlsx.write([]), Err("a file needs at least one sheet"))
+  assert.equal(xlsx.write([xlsx.Sheet(name: "A", rows: []), xlsx.Sheet(name: "a", rows: [])]), Err("two sheets have the same name"))
+end

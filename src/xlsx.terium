@@ -1,0 +1,737 @@
+# Reads and writes spreadsheets as Excel, LibreOffice and Google Sheets use them (`.xlsx`). A row can be a struct:
+#
+# ```terium
+# #| import xlsx
+# #| struct Order do
+# #|   item: String
+# #|   @xlsx.Name("Unit price")
+# #|   price: Decimal
+# #|   @xlsx.Time
+# #|   ordered: Int
+# #| end
+# #| fn work(orders: List[Order]) Result[Void, String] do
+# file = xlsx.write([xlsx.sheet("Orders", Order, orders)])?
+# again: List[Order] = xlsx.read(file, Order)?
+# #|   _ = again
+# #|   files.write_bytes("orders.xlsx", file)
+# #| end
+# ```
+#
+# Files can come from anybody: there are limits for what is unpacked, and a broken file is an `Err`.
+#
+# **Dates** have no time zone in a spreadsheet. Here they are milliseconds since 1970, as from `time.now()`, in UTC. To show the
+# time of a place, add `time.offset(moment, zone)` before writing.
+
+import archives
+import bytes
+import json
+import lists
+import maps
+import math
+import options
+import reflection
+import regex
+import results
+import strings
+import time
+
+## Sets the title of a column, if it is not the name of the field: `@xlsx.Name("Unit price")`.
+pub annotation Name(value: String)
+
+## Makes a column of dates of a field that is an `Int` with milliseconds since 1970.
+pub annotation Time
+
+## Sets how a column looks, in the language of spreadsheets: `@xlsx.Format("#,##0.00")` or `@xlsx.Format("dd.mm.yyyy")`.
+pub annotation Format(value: String)
+
+## One sheet of a file.
+pub struct Sheet do
+  name: String
+  rows: List[List[Cell]]
+  ## The first row is bold, and stays when scrolling. Only for writing, like all that follow.
+  has_header: Bool = false
+  ## How each column looks, like `0.00%`. Empty for the normal look.
+  formats: List[String] = []
+  ## The width of each column in characters. Without them, it is that of the longest cell.
+  widths: List[Float] = []
+end
+
+## The content of a cell.
+pub type Cell =
+  | Empty
+  | Text(text: String)
+  | Number(value: Float)
+  | Flag(value: Bool)
+  ## A date in milliseconds since 1970.
+  | Moment(at: Int)
+  ## For writing, without the `=`, and with English names: `Formula("SUM(A2:A9)")`. Reading gives the last result instead.
+  | Formula(text: String)
+  ## An error that is shown in the cell, like `#DIV/0!`.
+  | Failure(text: String)
+
+# ---- structs
+
+## Creates a sheet from structs, with the names of the fields in the first row.
+pub fn sheet[A](name: String, of: Type[A], rows: List[A]) Sheet do
+  columns = columns_of(of)
+  cells = lists.map(rows, row -> match json.from(row) do
+    json.Object(fields) -> lists.map(columns, c -> cell(options.unwrap_or(maps.get(fields, c.json), json.Null), c))
+    _ -> []
+  end)
+  header = lists.map(columns, c -> Text(text: c.title))
+  Sheet(name:, rows: [header] + cells, has_header: true, formats: lists.map(columns, c -> c.format))
+end
+
+## Reads the first sheet as structs. The first row has the names of the columns, in any order. Columns without a field are ignored,
+## and a missing one gives the default value of its field. An empty cell is `None` in an `Option`, and rows without any
+## content are skipped. The error says where a value does not fit: `row 3, price: expected a number, got "x"`.
+pub fn read[A](data: Bytes, of: Type[A]) Result[List[A], String] do
+  match lists.first(parse(data)?) do
+    Some(sheet) -> decode(sheet.rows, of)
+    None -> Err("there is no sheet in this file")
+  end
+end
+
+## Reads the sheet with this name.
+pub fn read[A](data: Bytes, of: Type[A], sheet: String) Result[List[A], String] do
+  sheets = parse(data)?
+  match lists.find(sheets, s -> s.name == sheet) do
+    Some(found) -> decode(found.rows, of)
+    None -> Err("there is no sheet `#{sheet}`, only #{lists.map(sheets, s -> "`#{s.name}`") |> lists.join(", ")}")
+  end
+end
+
+## Makes structs of rows from `parse`. For sheets where something else is above the names of the columns:
+## `xlsx.decode(lists.drop(sheet.rows, 3), Order)`.
+pub fn decode[A](rows: List[List[Cell]], of: Type[A]) Result[List[A], String] do
+  columns = columns_of(of)
+  match lists.find_index(rows, has_content) do
+    None -> Ok([])
+    Some(first) -> do
+      titles = lists.map(rows[first], c -> strings.trim(text_of(c)))
+      match lists.frequencies(titles) |> maps.entries |> lists.find((name, count) -> count > 1 and lists.any(columns, c -> c.title == name)) do
+        Some((name, _)) -> return Err("there are two columns called `#{name}`")
+        None -> decode_from(rows, first + 1, lists.map(titles, title -> lists.find(columns, c -> c.title == title)), of, [])
+      end
+    end
+  end
+end
+
+fn decode_from[A](rows: List[List[Cell]], i: Int, columns: List[Option[Column]], of: Type[A], done: List[A]) Result[List[A], String] do
+  if i >= lists.length(rows) do return Ok(done) end
+  if not has_content(rows[i]) do return decode_from(rows, i + 1, columns, of, done) end
+  cells = lists.zip(columns, rows[i] + lists.repeat(Empty, lists.length(columns) - lists.length(rows[i])))
+  fields = lists.filter_map(cells, (column, cell) -> options.then(column, c -> options.map(value(cell, c.kind), v -> (c.field, v))))
+  one = reflection.build(of, maps.from(fields)) |> results.map_err(why -> "row #{i + 1}, #{why}")
+  decode_from(rows, i + 1, columns, of, lists.append(done, one?))
+end
+
+fn has_content(row: List[Cell]) Bool, do: lists.any(row, c -> c != Empty and c != Text(text: ""))
+
+struct Column do
+  field: String
+  # What the field is called in JSON, through which the values come.
+  json: String
+  title: String
+  kind: String
+  is_time: Bool
+  format: String
+end
+
+fn columns_of[A](of: Type[A]) List[Column] do
+  lists.map(reflection.fields(of), f -> do
+    kind = if strings.starts_with(f.kind, "Option[") do strings.slice(f.kind, 7, strings.length(f.kind) - 1) else f.kind end
+    Column(
+      field: f.name,
+      json: options.unwrap_or(reflection.note(f, json.Name), f.name),
+      title: options.unwrap_or(reflection.note(f, Name), f.name),
+      kind:,
+      is_time: reflection.note(f, Time) != None,
+      format: options.unwrap_or(reflection.note(f, Format), ""),
+    )
+  end)
+end
+
+fn cell(value: Json, column: Column) Cell do
+  match value do
+    json.Null -> Empty
+    json.Text(text) -> Text(text:)
+    json.Flag(value) -> Flag(value:)
+    json.Number(value) -> Number(value:)
+    json.Whole(n) -> do
+      if column.is_time do
+        Moment(at: n)
+      elsif n >= 1_000_000_000_000_000 or n <= -1_000_000_000_000_000 do
+        # A spreadsheet only keeps 15 digits, and a long id would be another one.
+        Text(text: strings.from(n))
+      else
+        Number(value: math.to_float(n))
+      end
+    end
+    other -> Text(text: json.write(other))
+  end
+end
+
+# What a field gets from a cell. None is nothing, so the field gets its default value.
+fn value(cell: Cell, kind: String) Option[Json] do
+  match cell do
+    Empty -> if kind == "String" do Some(json.Text("")) else None end
+    Formula(_) -> if kind == "String" do Some(json.Text("")) else None end
+    Text(text) -> do
+      word = strings.trim(text)
+      if kind == "String" do
+        Some(json.Text(text))
+      elsif text == "" do
+        None
+      elsif kind == "Int" do
+        # Numbers are often stored as texts.
+        Some(options.unwrap_or(options.map(strings.parse_int(word), n -> json.Whole(n)), json.Text(text)))
+      elsif kind == "Float" or kind == "Decimal" do
+        Some(options.unwrap_or(options.map(strings.parse_float(word), n -> number(n, kind)), json.Text(text)))
+      elsif strings.starts_with(kind, "List[") or strings.starts_with(kind, "Map[") do
+        Some(results.unwrap_or(json.parse(text), json.Text(text)))
+      else
+        Some(json.Text(text))
+      end
+    end
+    Number(value) -> Some(number(value, kind))
+    Flag(value) -> Some(if kind == "String" do json.Text(text_of(cell)) else json.Flag(value) end)
+    Moment(at) -> Some(if kind == "Int" do json.Whole(at) else json.Text(text_of(cell)) end)
+    Failure(text) -> Some(json.Text(text))
+  end
+end
+
+fn number(value: Float, kind: String) Json do
+  if kind == "String" do
+    json.Text(text_of(Number(value:)))
+  elsif is_whole(value) do
+    json.Whole(math.to_int(value))
+  elsif kind == "Decimal" do
+    json.Number(short(value))
+  else
+    json.Number(value)
+  end
+end
+
+fn is_whole(value: Float) Bool, do: math.abs(value) < 9.0e15 and math.to_float(math.to_int(value)) == value
+
+# With 15 digits, as a spreadsheet shows it: 5.6 and not 5.6000000000000005.
+fn short(value: Float) Float do
+  # Also not for what is infinite or no number.
+  if value == 0.0 or value - value != 0.0 do return value end
+  digits = 14 - math.floor(math.log10(math.abs(value)))
+  if digits < 0 or digits > 300 do value else options.unwrap_or(strings.parse_float(math.format(value, digits)), value) end
+end
+
+## Returns what a cell shows, without the format of the cell. Dates are like `2026-12-29` or `2026-12-29 14:30:00`.
+pub fn text_of(cell: Cell) String do
+  match cell do
+    Empty -> ""
+    Text(text) -> text
+    Failure(text) -> text
+    Formula(text) -> "=" + text
+    Number(value) -> if is_whole(value) do strings.from(math.to_int(value)) else strings.from(short(value)) end
+    Flag(value) -> if value do "TRUE" else "FALSE" end
+    Moment(at) -> do
+      day, clock = options.unwrap(strings.split_once(time.to_iso(at), "T"))
+      if math.mod(at, DAY) == 0 do day else "#{day} #{strings.trim_suffix(clock, "Z") |> strings.trim_suffix(".000")}" end
+    end
+  end
+end
+
+DAY = 86_400_000
+
+# Days from the first day of a spreadsheet until 1970.
+UNTIL_1970 = 25_569
+
+# ---- reading
+
+## Returns all sheets of a file with their cells. Rows that miss in between are empty, and empty cells at the end of a row are left out.
+##
+## A file is a zip archive, and it can be small and become huge. Here no more than 100 MB come out of it.
+pub fn parse(data: Bytes) Result[List[Sheet], String], do: parse(data, 100_000_000)
+
+## The same with another limit, in bytes.
+pub fn parse(data: Bytes, most: Int) Result[List[Sheet], String] do
+  if bytes.starts_with(data, b"\xd0\xcf\x11\xe0") do return Err("this is an old .xls file, or one with a password") end
+  if not bytes.starts_with(data, b"PK") do return Err("this is no .xlsx file") end
+  files = archives.unzip(data, most)?
+  book_path = options.unwrap_or(target(files, "", "officeDocument"), "xl/workbook.xml")
+  book = part(files, book_path) |> results.map_err(_ -> "this is no .xlsx file, as it has no workbook")
+  book = book?
+  # Files of old versions for the Mac count from 1904.
+  is_1904 = lists.any(book, p -> name_of(p) == "workbookPr" and lists.contains(["1", "true"], attribute(p, "date1904")))
+  texts = match target(files, book_path, "sharedStrings") do
+    Some(path) -> shared(part(files, path)?)
+    None -> []
+  end
+  dates = match target(files, book_path, "styles") do
+    Some(path) -> date_styles(part(files, path)?)
+    None -> []
+  end
+  links = links_of(files, book_path)
+  known = Known(texts:, dates:, days: if is_1904 do 1462 else 0 end)
+  sheets = lists.filter(book, p -> name_of(p) == "sheet")
+  read_sheets(files, sheets, links, known, 0, [])
+end
+
+fn read_sheets(files: Map[String, Bytes], sheets: List[String], links: List[Relation], known: Known, i: Int, done: List[Sheet]) Result[List[Sheet], String] do
+  if i == lists.length(sheets) do return Ok(done) end
+  name = clean(attribute(sheets[i], "name"))
+  id = attribute(sheets[i], ":id")
+  match lists.find(links, l -> l.id == id) do
+    Some(link) when strings.ends_with(link.kind, "/worksheet") -> do
+      rows = results.then(part(files, link.path), parts -> rows_of(parts, known)) |> results.map_err(why -> "sheet `#{name}`: #{why}")
+      read_sheets(files, sheets, links, known, i + 1, lists.append(done, Sheet(name:, rows: rows?)))
+    end
+    # Others are only a chart.
+    _ -> read_sheets(files, sheets, links, known, i + 1, done)
+  end
+end
+
+struct Known do
+  texts: List[String]
+  # For each style, if it shows a date.
+  dates: List[Bool]
+  days: Int
+end
+
+# The parts of a file refer to each other.
+struct Relation do
+  id: String
+  kind: String
+  path: String
+end
+
+fn links_of(files: Map[String, Bytes], path: String) List[Relation] do
+  folder, name = options.unwrap_or(strings.split_last(path, "/"), ("", path))
+  place = if folder == "" do "_rels/#{name}.rels" else "#{folder}/_rels/#{name}.rels" end
+  match part(files, place) do
+    Err(_) -> []
+    Ok(parts) -> lists.filter(parts, p -> name_of(p) == "Relationship") |> lists.map(p -> do
+      Relation(id: attribute(p, "Id"), kind: attribute(p, "Type"), path: resolved(folder, clean(attribute(p, "Target"))))
+    end)
+  end
+end
+
+fn target(files: Map[String, Bytes], path: String, kind: String) Option[String] do
+  lists.find(links_of(files, path), l -> strings.ends_with(l.kind, "/" + kind)) |> options.map(l -> l.path)
+end
+
+fn resolved(folder: String, path: String) String do
+  if strings.starts_with(path, "/") do return strings.trim_prefix(path, "/") end
+  lists.reduce(strings.split(path, "/"), if folder == "" do [] else strings.split(folder, "/") end, (all, one) -> match one do
+    "" -> all
+    "." -> all
+    ".." -> lists.take(all, lists.length(all) - 1)
+    _ -> lists.append(all, one)
+  end) |> lists.join("/")
+end
+
+# ---- XML
+#
+# In XML, a `<` only ever begins a tag. So splitting there gives pieces of a tag and the text behind it: `c r="A1">text`.
+# That is much faster than looking at every character.
+
+fn part(files: Map[String, Bytes], path: String) Result[List[String], String] do
+  data = match maps.get(files, path) do
+    Some(data) -> data
+    # Some programs do not care about the case.
+    None -> do
+      low = strings.lower(path)
+      match lists.find(maps.keys(files), k -> strings.lower(strings.replace(k, "\\", "/")) == low) do
+        Some(key) -> files[key]
+        None -> return Err("`#{path}` is missing in the file")
+      end
+    end
+  end
+  text = strings.from_bytes(data) |> results.map_err(_ -> "`#{path}` is not UTF-8")
+  Ok(strings.split(plain(text?), "<"))
+end
+
+# Without comments, and with normal text for CDATA.
+fn plain(text: String) String do
+  # In XML, every line break is a `\n`.
+  text = if strings.contains(text, "\r") do strings.replace(text, "\r\n", "\n") |> strings.replace("\r", "\n") else text end
+  if not strings.contains(text, "<!") do return text end
+  parts = strings.split(text, "<![CDATA[")
+  text = parts[0] + (lists.map(lists.drop(parts, 1), p -> match strings.split_once(p, "]]>") do
+    Some((inside, behind)) -> escape(inside) + behind
+    None -> ""
+  end) |> lists.join(""))
+  parts = strings.split(text, "<!--")
+  parts[0] + (lists.map(lists.drop(parts, 1), p -> match strings.split_once(p, "-->") do
+    Some((_, behind)) -> behind
+    None -> ""
+  end) |> lists.join(""))
+end
+
+# The tag of a piece, and the text behind it.
+fn halves(piece: String) (String, String) do
+  match strings.find(piece, ">") do
+    None -> (piece, "")
+    Some(at) -> tag_until(piece, at)
+  end
+end
+
+# A `>` can also be in an attribute.
+fn tag_until(piece: String, at: Int) (String, String) do
+  tag = strings.slice(piece, 0, at)
+  behind = strings.slice(piece, at + 1, strings.length(piece))
+  if strings.contains(tag, "\"") and strings.count(tag, "\"") % 2 == 1 do
+    match strings.find(behind, ">") do
+      Some(more) -> return tag_until(piece, at + 1 + more)
+      None -> return (piece, "")
+    end
+  end
+  (tag, behind)
+end
+
+# `x:row spans="1:2"` is a `row`, and `/x:row` a `/row`.
+fn name_of(piece: String) String do
+  tag, _ = halves(piece)
+  name_in(tag)
+end
+
+fn name_in(tag: String) String do
+  name = options.unwrap_or(lists.first(strings.words(tag)), "")
+  name = if strings.starts_with(name, "/") do name else strings.trim_suffix(name, "/") end
+  match strings.split_once(name, ":") do
+    None -> name
+    Some((start, name)) -> if strings.starts_with(start, "/") do "/" + name else name end
+  end
+end
+
+# Returns `""` if it is missing. With `:id`, it can have any prefix.
+fn attribute(piece: String, name: String) String do
+  tag, _ = halves(piece)
+  attribute_in(tag, name)
+end
+
+fn attribute_in(tag: String, name: String) String do
+  tag = if strings.contains(tag, "\n") or strings.contains(tag, "\t") or strings.contains(tag, "\r") do lists.join(strings.words(tag), " ") else tag end
+  start = if strings.starts_with(name, ":") do name else " " + name end
+  match strings.split_once(tag, start + "=\"") do
+    Some((_, rest)) -> options.unwrap_or(options.map(strings.split_once(rest, "\""), p -> p[0]), "")
+    None -> match strings.split_once(tag, start + "='") do
+      Some((_, rest)) -> options.unwrap_or(options.map(strings.split_once(rest, "'"), p -> p[0]), "")
+      None -> ""
+    end
+  end
+end
+
+fn escape(text: String) String do
+  text |> strings.replace("&", "&amp;") |> strings.replace("<", "&lt;") |> strings.replace(">", "&gt;") |> strings.replace("\"", "&quot;")
+end
+
+# The text of XML. Characters that XML does not allow are written like `_x0007_`.
+fn clean(text: String) String do
+  text = if strings.contains(text, "&") do
+    regex.replace_with(text, "&(#[0-9]{1,7}|#x[0-9a-fA-F]{1,6}|[a-z]+);", m -> do
+      name = strings.slice(m.text, 1, strings.length(m.text) - 1)
+      match name do
+        "lt" -> "<"
+        "gt" -> ">"
+        "amp" -> "&"
+        "quot" -> "\""
+        "apos" -> "'"
+        _ -> do
+          number = if strings.starts_with(name, "#x") do strings.parse_int(strings.trim_prefix(name, "#x"), 16) else strings.parse_int(strings.trim_prefix(name, "#")) end
+          options.then(number, n -> strings.from_code_points([n])) |> options.unwrap_or(m.text)
+        end
+      end
+    end)
+  else
+    text
+  end
+  if not strings.contains(text, "_x") do return text end
+  regex.replace_with(text, "_x[0-9a-fA-F]{4}_", m -> do
+    strings.parse_int(strings.slice(m.text, 2, 6), 16) |> options.then(n -> strings.from_code_points([n])) |> options.unwrap_or(m.text)
+  end)
+end
+
+# ---- the parts of a file
+
+# All texts, to which the cells only refer.
+fn shared(parts: List[String]) List[String] do
+  done, _, _ = lists.reduce(parts, ([], [], false), (so_far, piece) -> do
+    done, text, is_sound = so_far
+    tag, behind = halves(piece)
+    match name_in(tag) do
+      "si" -> if strings.ends_with(tag, "/") do (lists.append(done, ""), [], false) else (done, [], false) end
+      "/si" -> (lists.append(done, clean(lists.join(text, ""))), [], false)
+      # How something is pronounced in Japanese is no part of the text.
+      "rPh" -> (done, text, true)
+      "/rPh" -> (done, text, false)
+      "t" when not is_sound -> (done, lists.append(text, behind), false)
+      _ -> so_far
+    end
+  end)
+  done
+end
+
+fn date_styles(parts: List[String]) List[Bool] do
+  own = lists.filter(parts, p -> name_of(p) == "numFmt") |> lists.map(p -> (attribute(p, "numFmtId"), is_date(clean(attribute(p, "formatCode"))))) |> maps.from
+  _, all = lists.reduce(parts, (false, []), (so_far, piece) -> do
+    is_inside, all = so_far
+    match name_of(piece) do
+      "cellXfs" -> (true, all)
+      "/cellXfs" -> (false, all)
+      "xf" when is_inside -> do
+        id = attribute(piece, "numFmtId")
+        n = options.unwrap_or(strings.parse_int(id), 0)
+        # These have a meaning without a definition. 46 is a duration.
+        normal = n >= 14 and n <= 22 or n >= 27 and n <= 36 or n == 45 or n == 47 or n >= 50 and n <= 58
+        (true, lists.append(all, options.unwrap_or(maps.get(own, id), normal)))
+      end
+      _ -> so_far
+    end
+  end)
+  all
+end
+
+# If a format like `[$-409]d. mmm yyyy` shows a date. A duration, like `[h]:mm`, is a number.
+fn is_date(format: String) Bool do
+  low = strings.lower(format)
+  if regex.contains(low, r"\[(h+|m+|s+)\]") do return false end
+  bare = regex.replace(low, "\"[^\"]*\"|" + r"\\.|_.|\*.|\[[^\]]*\]|general", "")
+  regex.contains(bare, "[dmyhs]")
+end
+
+struct Scan do
+  rows: List[List[Cell]] = []
+  row: List[Cell] = []
+  # The number of the row, from 1.
+  number: Int = 0
+  column: Int = 0
+  kind: String = ""
+  style: Int = 0
+  value: List[String] = []
+  is_sound: Bool = false
+  # How many cells and rows were not in the file.
+  added: Int = 0
+end
+
+fn rows_of(parts: List[String], known: Known) Result[List[List[Cell]], String], do: scan(parts, 0, Scan(), known)
+
+fn scan(parts: List[String], i: Int, s: Scan, known: Known) Result[List[List[Cell]], String] do
+  if i == lists.length(parts) do return Ok(s.rows) end
+  tag, behind = halves(parts[i])
+  s = match name_in(tag) do
+    "row" -> do
+      number = options.unwrap_or(strings.parse_int(attribute_in(tag, "r")), s.number + 1)
+      if number <= s.number or number > MOST_ROWS do return Err("the rows are in a wrong order") end
+      s with (number:, row: [], column: 0)
+    end
+    "/row" -> do
+      if s.row == [] do
+        s
+      else
+        missing = s.number - 1 - lists.length(s.rows)
+        if s.added + missing > MOST_ADDED do return Err("there are too many empty cells") end
+        s with (rows: lists.append(if missing > 0 do s.rows + lists.repeat([], missing) else s.rows end, s.row), row: [], added: s.added + missing)
+      end
+    end
+    "c" -> do
+      place = attribute_in(tag, "r")
+      column = if place == "" do s.column + 1 else column_of(place)? end
+      if column <= s.column or column > MOST_COLUMNS do return Err("the cells of row #{s.number} are in a wrong order") end
+      s with (column:, kind: attribute_in(tag, "t"), style: options.unwrap_or(strings.parse_int(attribute_in(tag, "s")), 0), value: [], is_sound: false)
+    end
+    "v" -> s with (value: [behind])
+    "t" when not s.is_sound -> s with (value: lists.append(s.value, behind))
+    "rPh" -> s with (is_sound: true)
+    "/rPh" -> s with (is_sound: false)
+    "/c" -> match content(lists.join(s.value, ""), s.kind, s.style, known)? do
+      Empty -> s
+      cell -> do
+        missing = s.column - 1 - lists.length(s.row)
+        if s.added + missing > MOST_ADDED do return Err("there are too many empty cells") end
+        s with (row: lists.append(if missing > 0 do s.row + lists.repeat(Empty, missing) else s.row end, cell), added: s.added + missing)
+      end
+    end
+    _ -> s
+  end
+  scan(parts, i + 1, s, known)
+end
+
+MOST_ROWS = 1_048_576
+MOST_COLUMNS = 16_384
+MOST_ADDED = 5_000_000
+
+# `BC12` is in column 55.
+fn column_of(place: String) Result[Int, String] do
+  column = lists.reduce(strings.code_points(place), 0, (sum, b) -> if b >= 65 and b <= 90 and sum < MOST_COLUMNS do sum * 26 + b - 64 else sum end)
+  if column == 0 do Err("`#{place}` is no cell") else Ok(column) end
+end
+
+fn content(value: String, kind: String, style: Int, known: Known) Result[Cell, String] do
+  match kind do
+    "s" -> match options.then(strings.parse_int(strings.trim(value)), n -> lists.get(known.texts, n)) do
+      Some(text) -> Ok(Text(text:))
+      None -> if value == "" do Ok(Empty) else Err("the text #{value} is missing") end
+    end
+    "str" -> Ok(Text(text: clean(value)))
+    "inlineStr" -> Ok(Text(text: clean(value)))
+    "b" -> Ok(if value == "" do Empty else Flag(value: strings.trim(value) == "1" or strings.trim(value) == "true") end)
+    "e" -> Ok(Failure(text: clean(value)))
+    "d" -> Ok(match time.parse_iso(strings.trim(value)) do
+      Some(at) -> Moment(at:)
+      None -> Text(text: value)
+    end)
+    _ -> do
+      if value == "" do return Ok(Empty) end
+      match strings.parse_float(strings.trim(value)) do
+        None -> Err("`#{value}` is no number")
+        Some(n) when n - n != 0.0 -> Err("`#{value}` is no number")
+        Some(n) -> Ok(if options.unwrap_or(lists.get(known.dates, style), false) do moment(n, known.days) else Number(value: n) end)
+      end
+    end
+  end
+end
+
+fn moment(value: Float, days: Int) Cell do
+  value = value + math.to_float(days)
+  # A time without a day, or nothing that has a date.
+  if value < 1.0 or value >= 2_958_466.0 do return Number(value:) end
+  # In a spreadsheet, there was a 29 February 1900.
+  value = if value < 60.0 do value + 1.0 else value end
+  Moment(at: math.round((value - math.to_float(UNTIL_1970)) * math.to_float(DAY)))
+end
+
+# ---- writing
+
+## Creates a file. An `Err` is what a spreadsheet does not accept, like a name of a sheet with more than 31 characters.
+##
+## Texts are always texts: one that begins with `=` is no formula, as it would be in a CSV file.
+pub fn write(sheets: List[Sheet]) Result[Bytes, String] do
+  if sheets == [] do return Err("a file needs at least one sheet") end
+  problem = lists.filter_map(sheets, problem_of) |> lists.first
+  if problem != None do return Err(options.unwrap(problem)) end
+  names = lists.map(sheets, s -> strings.lower(s.name))
+  if lists.length(lists.unique(names)) != lists.length(names) do return Err("two sheets have the same name") end
+  formats = lists.flat_map(sheets, s -> s.formats) |> lists.filter(f -> f != "") |> lists.unique
+  formats = lists.unique([ONLY_DAY, WITH_TIME] + formats)
+  styles = maps.from(lists.map(lists.enumerate(formats), (i, f) -> (f, i + 2)))
+  written = lists.map(lists.enumerate(sheets), (i, s) -> ("xl/worksheets/sheet#{i + 1}.xml", strings.bytes(sheet_xml(s, styles, i == 0))))
+  numbers = 1..lists.length(sheets)
+  others = [
+    ("[Content_Types].xml", HEAD + "<Types xmlns=\"#{PACKAGE}/content-types\"><Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/><Default Extension=\"xml\" ContentType=\"application/xml\"/><Override PartName=\"/xl/workbook.xml\" ContentType=\"#{KIND}.sheet.main+xml\"/><Override PartName=\"/xl/styles.xml\" ContentType=\"#{KIND}.styles+xml\"/>" + lists.join(lists.map(numbers, n -> "<Override PartName=\"/xl/worksheets/sheet#{n}.xml\" ContentType=\"#{KIND}.worksheet+xml\"/>"), "") + "</Types>"),
+    ("_rels/.rels", HEAD + "<Relationships xmlns=\"#{PACKAGE}/relationships\"><Relationship Id=\"rId1\" Type=\"#{RELATION}/officeDocument\" Target=\"xl/workbook.xml\"/></Relationships>"),
+    ("xl/workbook.xml", HEAD + "<workbook xmlns=\"#{MAIN}\" xmlns:r=\"#{RELATION}\"><sheets>" + lists.join(lists.map(lists.enumerate(sheets), (i, s) -> "<sheet name=\"#{escape(s.name)}\" sheetId=\"#{i + 1}\" r:id=\"rId#{i + 1}\"/>"), "") + "</sheets><calcPr calcId=\"191029\" fullCalcOnLoad=\"1\"/></workbook>"),
+    ("xl/_rels/workbook.xml.rels", HEAD + "<Relationships xmlns=\"#{PACKAGE}/relationships\">" + lists.join(lists.map(numbers, n -> "<Relationship Id=\"rId#{n}\" Type=\"#{RELATION}/worksheet\" Target=\"worksheets/sheet#{n}.xml\"/>"), "") + "<Relationship Id=\"rId#{lists.length(sheets) + 1}\" Type=\"#{RELATION}/styles\" Target=\"styles.xml\"/></Relationships>"),
+    ("xl/styles.xml", styles_xml(formats)),
+  ]
+  archives.zip(maps.from(lists.map(others, (path, text) -> (path, strings.bytes(text))) + written))
+end
+
+HEAD = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n"
+MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+RELATION = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+PACKAGE = "http://schemas.openxmlformats.org/package/2006"
+KIND = "application/vnd.openxmlformats-officedocument.spreadsheetml"
+ONLY_DAY = "yyyy-mm-dd"
+WITH_TIME = "yyyy-mm-dd hh:mm:ss"
+
+fn problem_of(sheet: Sheet) Option[String] do
+  name = sheet.name
+  if name == "" or strings.length(name) > 31 do return Some("the name of a sheet has 1 to 31 characters, and not `#{name}`") end
+  if regex.contains(name, r"[\[\]:*?/\\\x00-\x1f]") or strings.starts_with(name, "'") or strings.ends_with(name, "'") do
+    return Some("a sheet cannot be called `#{name}`, as [ ] : * ? / \\ and a ' at the start or end are not allowed")
+  end
+  if lists.length(sheet.rows) > MOST_ROWS do return Some("sheet `#{name}` has more than #{MOST_ROWS} rows") end
+  if lists.any(sheet.rows, r -> lists.length(r) > MOST_COLUMNS) do return Some("sheet `#{name}` has more than #{MOST_COLUMNS} columns") end
+  is_long = cell -> match cell do
+    Text(text) -> strings.length(text) > 16_000 and size_of(text) > 32_767
+    Formula(text) -> strings.length(text) > 8_192
+    _ -> false
+  end
+  lists.find_index(sheet.rows, r -> lists.any(r, is_long)) |> options.map(i -> "a text in row #{i + 1} of sheet `#{name}` is too long, as a cell has room for 32,767 characters")
+end
+
+# Spreadsheets count in UTF-16, where an emoji is two characters.
+fn size_of(text: String) Int, do: lists.reduce(strings.code_points(text), 0, (sum, c) -> if c > 65_535 do sum + 2 else sum + 1 end)
+
+fn styles_xml(formats: List[String]) String do
+  own = lists.map(lists.enumerate(formats), (i, f) -> "<numFmt numFmtId=\"#{164 + i}\" formatCode=\"#{escape(f)}\"/>") |> lists.join("")
+  looks = lists.map(lists.enumerate(formats), (i, _) -> "<xf numFmtId=\"#{164 + i}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>") |> lists.join("")
+  font = "<sz val=\"11\"/><name val=\"Calibri\"/><family val=\"2\"/></font>"
+  HEAD + "<styleSheet xmlns=\"#{MAIN}\"><numFmts count=\"#{lists.length(formats)}\">#{own}</numFmts><fonts count=\"2\"><font>#{font}<font><b/>#{font}</fonts>" + "<fills count=\"2\"><fill><patternFill patternType=\"none\"/></fill><fill><patternFill patternType=\"gray125\"/></fill></fills><borders count=\"1\"><border><left/><right/><top/><bottom/><diagonal/></border></borders>" + "<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs><cellXfs count=\"#{lists.length(formats) + 2}\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/><xf numFmtId=\"0\" fontId=\"1\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\"/>#{looks}</cellXfs>" + "<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles></styleSheet>"
+end
+
+fn sheet_xml(sheet: Sheet, styles: Map[String, Int], is_first: Bool) String do
+  width = lists.reduce(sheet.rows, 0, (most, r) -> math.max(most, lists.length(r)))
+  names = lists.map(0..(width - 1), column_name)
+  own = lists.map(0..(width - 1), i -> options.unwrap_or(maps.get(styles, options.unwrap_or(lists.get(sheet.formats, i), "")), 0))
+  days = (styles[ONLY_DAY], styles[WITH_TIME])
+  rows = lists.map(lists.enumerate(sheet.rows), (i, row) -> do
+    cells = lists.map(lists.enumerate(row), (c, cell) -> cell_xml(cell, "#{names[c]}#{i + 1}", if i == 0 and sheet.has_header do 1 else own[c] end, days))
+    if cells == [] do "" else "<row r=\"#{i + 1}\">#{lists.join(cells, "")}</row>" end
+  end)
+  selected = if is_first do " tabSelected=\"1\"" else "" end
+  view = if sheet.has_header do
+    "<sheetView#{selected} workbookViewId=\"0\"><pane ySplit=\"1\" topLeftCell=\"A2\" activePane=\"bottomLeft\" state=\"frozen\"/></sheetView>"
+  else
+    "<sheetView#{selected} workbookViewId=\"0\"/>"
+  end
+  widths = lists.map(lists.enumerate(widths_of(sheet, width)), (i, w) -> "<col min=\"#{i + 1}\" max=\"#{i + 1}\" width=\"#{w}\" customWidth=\"1\"/>")
+  columns = if widths == [] do "" else "<cols>#{lists.join(widths, "")}</cols>" end
+  HEAD + "<worksheet xmlns=\"#{MAIN}\"><sheetViews>#{view}</sheetViews>#{columns}<sheetData>" + lists.join(rows, "") + "</sheetData></worksheet>"
+end
+
+fn column_name(at: Int) String do
+  last = options.unwrap(strings.from_code_points([65 + at % 26]))
+  if at < 26 do last else column_name(at / 26 - 1) + last end
+end
+
+fn widths_of(sheet: Sheet, width: Int) List[Float] do
+  if sheet.widths != [] do return sheet.widths end
+  # The first rows are enough to see how wide a column is.
+  most = lists.reduce(lists.take(sheet.rows, 1000), lists.repeat(0, width), (all, row) -> do
+    lists.reduce(lists.enumerate(row), all, (all, pair) -> do
+      at, cell = pair
+      lists.put(all, at, math.max(all[at], strings.length(strings.slice(text_of(cell), 0, 60))))
+    end)
+  end)
+  lists.map(most, n -> math.to_float(math.max(n, 8)) + 2.0)
+end
+
+fn cell_xml(cell: Cell, place: String, style: Int, days: (Int, Int)) String do
+  look = if style == 0 do "" else " s=\"#{style}\"" end
+  match cell do
+    Empty -> ""
+    Text(text) -> "<c r=\"#{place}\"#{look} t=\"inlineStr\"><is><t xml:space=\"preserve\">#{allowed(text)}</t></is></c>"
+    Number(value) -> do
+      if value - value != 0.0 do
+        # Not a number, or infinite.
+        "<c r=\"#{place}\"#{look} t=\"e\"><v>#NUM!</v></c>"
+      else
+        "<c r=\"#{place}\"#{look}><v>#{if is_whole(value) do strings.from(math.to_int(value)) else strings.from(value) end}</v></c>"
+      end
+    end
+    Flag(value) -> "<c r=\"#{place}\"#{look} t=\"b\"><v>#{if value do 1 else 0 end}</v></c>"
+    Formula(text) -> "<c r=\"#{place}\"#{look}><f>#{allowed(strings.trim_prefix(text, "="))}</f></c>"
+    Failure(text) -> "<c r=\"#{place}\"#{look} t=\"e\"><v>#{allowed(text)}</v></c>"
+    Moment(at) -> do
+      # Milliseconds that a spreadsheet can count, from 1900 to 9999.
+      if at < -2_208_988_800_000 or at >= 253_402_300_800_000 do return cell_xml(Text(text: text_of(cell)), place, style, days) end
+      value = math.to_float(at) / math.to_float(DAY) + math.to_float(UNTIL_1970)
+      value = if value < 61.0 do value - 1.0 else value end
+      look = if style > 1 do style elsif math.mod(at, DAY) == 0 do days[0] else days[1] end
+      "<c r=\"#{place}\" s=\"#{look}\"><v>#{if is_whole(value) do strings.from(math.to_int(value)) else strings.from(value) end}</v></c>"
+    end
+  end
+end
+
+# XML has no way to write some characters.
+fn allowed(text: String) String do
+  # In a cell, a line ends with `\n` alone.
+  text = strings.replace(text, "\r\n", "\n")
+  text = if strings.contains(text, "_x") do regex.replace(text, "_(x[0-9a-fA-F]{4}_)", "_x005F_$1") else text end
+  text = if regex.contains(text, r"[\x00-\x08\x0b-\x1f\u{fffe}\u{ffff}]") do
+    regex.replace_with(text, r"[\x00-\x08\x0b-\x1f\u{fffe}\u{ffff}]", m -> "_x#{strings.pad_start(strings.upper(math.to_base(strings.code_points(m.text)[0], 16)), 4, "0")}_")
+  else
+    text
+  end
+  escape(text)
+end

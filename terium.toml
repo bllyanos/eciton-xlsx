@@ -1,7 +1,0 @@
-[package]
-name = "xlsx"
-version = "0.1.0"
-terium = "0.7"
-description = "Reads and writes .xlsx spreadsheets for Tetramorium, with structs as rows"
-license = "MIT OR Apache-2.0"
-repository = "github.com/bllyanos/tm-xlsx"

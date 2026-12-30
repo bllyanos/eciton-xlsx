@@ -1,6 +1,6 @@
 # Reads and writes spreadsheets as Excel, LibreOffice and Google Sheets use them (`.xlsx`). A row can be a struct:
 #
-# ```terium
+# ```eciton
 # #| import xlsx
 # #| struct Order do
 # #|   item: String

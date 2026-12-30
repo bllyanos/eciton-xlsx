@@ -1,19 +1,19 @@
-# tm-xlsx
+# eciton-xlsx
 
 Reads and writes `.xlsx` spreadsheets, as Excel, LibreOffice and Google Sheets use them, for
-[Tetramorium](https://github.com/bllyanos/tetramorium-lang). A row can be a struct.
+[Eciton](https://github.com/bllyanos/eciton-lang). A row can be a struct.
 
-**Status: experimental**, like Tetramorium itself. The API can change with every version. It needs Tetramorium 0.7.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.7.
 
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tm-xlsx
+eciton add github.com/bllyanos/eciton-xlsx
 ```
 
 ## Structs as rows
 
-```terium
+```eciton
 import files
 import xlsx
 
@@ -48,7 +48,7 @@ where a value does not fit: `row 3, price: expected a number, got "x"`.
 
 ## Cells
 
-```terium
+```eciton
 import xlsx
 
 fn report() Result[Bytes, String] do
@@ -82,7 +82,7 @@ if there is a title above the names of the columns.
 ## Development
 
 ```sh
-terium test
+eciton test
 ```
 
 The files were also checked with LibreOffice and openpyxl, but not with Excel itself yet.

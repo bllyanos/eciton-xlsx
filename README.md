@@ -1,4 +1,4 @@
-# tetramorium-xlsx
+# tm-xlsx
 
 Reads and writes `.xlsx` spreadsheets, as Excel, LibreOffice and Google Sheets use them, for
 [Tetramorium](https://github.com/bllyanos/tetramorium-lang). A row can be a struct.
@@ -8,7 +8,7 @@ Reads and writes `.xlsx` spreadsheets, as Excel, LibreOffice and Google Sheets u
 ## Installation
 
 ```sh
-terium add github.com/bllyanos/tetramorium-xlsx
+terium add github.com/bllyanos/tm-xlsx
 ```
 
 ## Structs as rows

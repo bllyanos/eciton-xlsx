@@ -3,7 +3,7 @@
 Reads and writes `.xlsx` spreadsheets, as Excel, LibreOffice and Google Sheets use them, for
 [Eciton](https://github.com/bllyanos/eciton-lang). A row can be a struct.
 
-**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.9.
+**Status: experimental**, like Eciton itself. The API can change with every version. It needs Eciton 0.10.
 
 ## Installation
 
